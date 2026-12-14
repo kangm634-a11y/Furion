@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>FURION Face Analyzer</title>
+<style>
+:root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#202733;background:#f4f6f8}
+*{box-sizing:border-box}body{margin:0;padding:18px;max-width:1100px;margin-inline:auto}
+header{margin-bottom:16px}h1{font-size:25px;margin:0 0 6px}p{color:#5b6572;line-height:1.5}
+.panel{background:white;border:1px solid #dce2e8;border-radius:16px;padding:16px;margin:12px 0}
+.video-wrap{position:relative;background:#111;border-radius:12px;overflow:hidden;min-height:220px}
+video{display:block;width:100%;transform:scaleX(-1)}#overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+button{border:0;border-radius:10px;padding:12px 16px;font-size:15px;font-weight:600;background:#146b66;color:white}
+button.secondary{background:#e8eef1;color:#25313c}button:disabled{opacity:.45}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.metric{background:#f5f7f8;border-radius:12px;padding:12px}
+.metric span{display:block;color:#687381;font-size:13px;margin-bottom:5px}
+.metric strong{font-size:22px;font-variant-numeric:tabular-nums}
+.status{font-weight:650}.small{font-size:12px;color:#6b7580}
+@media(min-width:700px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<header>
+<h1>FURION Face Analyzer</h1>
+<p>얼굴 특징 추출 실험용 초기 버전입니다. 이 버전은 졸음 여부를 판정하지 않습니다.</p>
+</header>
+<section class="panel">
+<div class="video-wrap">
+<video id="video" playsinline muted></video>
+<canvas id="overlay"></canvas>
+</div>
+<div class="actions">
+<button id="start">카메라 시작</button>
+<button id="stop" class="secondary" disabled>카메라 종료</button>
+<button id="csv" class="secondary" disabled>CSV 저장</button>
+</div>
+<p id="status" class="status">준비됨 — 카메라 시작을 눌러주세요.</p>
+<p class="small">카메라 영상과 분석값은 이 브라우저 안에서 처리합니다. CSV 저장을 누르기 전에는 파일로 저장하지 않습니다.</p>
+</section>
+<section class="panel">
+<h2>실시간 측정값</h2>
+<div class="grid">
+<div class="metric"><span>왼쪽 눈 깜빡임 점수</span><strong id="leftEye">—</strong></div>
+<div class="metric"><span>오른쪽 눈 깜빡임 점수</span><strong id="rightEye">—</strong></div>
+<div class="metric"><span>입 벌림 점수</span><strong id="jaw">—</strong></div>
+<div class="metric"><span>고개 Pitch (근사값)</span><strong id="pitch">—</strong></div>
+<div class="metric"><span>고개 Yaw (근사값)</span><strong id="yaw">—</strong></div>
+<div class="metric"><span>고개 Roll (근사값)</span><strong id="roll">—</strong></div>
+</div>
+<p class="small">눈·입 점수는 0~1 범위의 표정 추정값입니다. 고개 각도는 얼굴 변환 행렬에서 계산한 근사값이며, 카메라 각도와 기기 방향에 따라 오차가 있을 수 있습니다.</p>
+</section>
+<script type="module">
+import { FilesetResolver, FaceLandmarker, DrawingUtils } from
+"https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const $ = id => document.getElementById(id);
+const video=$("video"), canvas=$("overlay"), ctx=canvas.getContext("2d");
+let landmarker=null, stream=null, running=false, lastLog=0, rows=[];
+const modelUrl="https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+
+function show(id,value){$(id).textContent=value}
+function matrixAngles(matrix){
+  if(!matrix || !matrix.length) return {pitch:NaN,yaw:NaN,roll:NaN};
+  // Face transformation matrix is a 4x4 matrix. Values are read as a column-major matrix.
+  const m=matrix;
+  const r00=m[0], r10=m[1], r20=m[2], r21=m[6], r22=m[10], r01=m[4], r11=m[5];
+  const yaw=Math.asin(Math.max(-1,Math.min(1,-r20)));
+  const pitch=Math.atan2(r21,r22);
+  const roll=Math.atan2(r10,r00);
+  const d=180/Math.PI;
+  return {pitch:pitch*d,yaw:yaw*d,roll:roll*d};
+}
+function fmt(v){return Number.isFinite(v)?v.toFixed(3):"—"}
+function angle(v){return Number.isFinite(v)?v.toFixed(1)+"°":"—"}
+
+async function init(){
+  const vision=await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+  landmarker=await FaceLandmarker.createFromOptions(vision,{
+    baseOptions:{modelAssetPath:modelUrl,delegate:"GPU"},
+    runningMode:"VIDEO",numFaces:1,
+    outputFaceBlendshapes:true,
+    outputFacialTransformationMatrixes:true
+  });
+}
+function resizeCanvas(){
+  const w=video.videoWidth,h=video.videoHeight;
+  if(!w||!h)return;
+  canvas.width=w;canvas.height=h;
+}
+function loop(){
+  if(!running)return;
+  if(video.readyState>=2 && landmarker){
+    if(canvas.width!==video.videoWidth || canvas.height!==video.videoHeight)resizeCanvas();
+    const result=landmarker.detectForVideo(video,performance.now());
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    if(result.faceLandmarks?.length){
+      const drawing=new DrawingUtils(ctx);
+      drawing.drawConnectors(result.faceLandmarks[0],FaceLandmarker.FACE_LANDMARKS_TESSELATION,
+        {color:"#a8d8d2",lineWidth:.45});
+      const categories=result.faceBlendshapes?.[0]?.categories || [];
+      const score=name=>categories.find(x=>x.categoryName===name)?.score ?? NaN;
+      const left=score("eyeBlinkLeft"),right=score("eyeBlinkRight"),jaw=score("jawOpen");
+      const a=matrixAngles(result.facialTransformationMatrixes?.[0]?.data);
+      show("leftEye",fmt(left));show("rightEye",fmt(right));show("jaw",fmt(jaw));
+      show("pitch",angle(a.pitch));show("yaw",angle(a.yaw));show("roll",angle(a.roll));
+      const now=Date.now();
+      if(now-lastLog>=500){
+        rows.push([new Date(now).toISOString(),left,right,jaw,a.pitch,a.yaw,a.roll]);
+        lastLog=now;
+      }
+      $("status").textContent="얼굴 추적 중 · 기록 "+rows.length+"개";
+    }else{
+      $("status").textContent="얼굴을 찾지 못했습니다. 카메라를 향해 주세요.";
+      ["leftEye","rightEye","jaw","pitch","yaw","roll"].forEach(id=>show(id,"—"));
+    }
+  }
+  requestAnimationFrame(loop);
+}
+$("start").addEventListener("click",async()=>{
+  $("start").disabled=true;
+  try{
+    $("status").textContent="얼굴 분석 모델을 불러오는 중...";
+    if(!landmarker)await init();
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user"},audio:false});
+    video.srcObject=stream;await video.play();resizeCanvas();
+    rows=[];lastLog=0;running=true;
+    $("stop").disabled=false;$("csv").disabled=false;
+    $("status").textContent="카메라 실행 중";
+    loop();
+  }catch(e){
+    $("status").textContent="실행 오류: "+(e.message||e)+" — HTTPS 주소와 카메라 권한을 확인해 주세요.";
+    $("start").disabled=false;
+  }
+});
+$("stop").addEventListener("click",()=>{
+  running=false;
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=null;video.srcObject=null;ctx.clearRect(0,0,canvas.width,canvas.height);
+  $("start").disabled=false;$("stop").disabled=true;
+  $("status").textContent="카메라가 종료되었습니다.";
+});
+$("csv").addEventListener("click",()=>{
+  if(!rows.length){$("status").textContent="저장할 측정 데이터가 없습니다.";return;}
+  const header=["timestamp","eyeBlinkLeft","eyeBlinkRight","jawOpen","pitch_deg_approx","yaw_deg_approx","roll_deg_approx"];
+  const csv=[header,...rows].map(r=>r.map(v=>typeof v==="number"?(Number.isFinite(v)?v:""):`"${String(v??"").replaceAll('"','""')}"`).join(",")).join("\n");
+  const blob=new Blob(["\uFEFF"+csv],{type:"text/csv;charset=utf-8"});
+  const url=URL.createObjectURL(blob),a=document.createElement("a");
+  a.href=url;a.download="furion-face-data.csv";a.click();URL.revokeObjectURL(url);
+});
+</script>
+</body>
+</html>
